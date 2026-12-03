@@ -51,6 +51,73 @@ func TestParserRejectsDeepDeltaChain(t *testing.T) {
 	require.ErrorContains(t, err, "delta chain depth")
 }
 
+// heldContentObserver records, each time an object is resolved, how many
+// more objects the parser holds the content of than the delta chain of
+// that object is long.
+type heldContentObserver struct {
+	parser   *Parser
+	resolved []plumbing.Hash
+	excess   int
+}
+
+func (o *heldContentObserver) OnHeader(uint32) error { return nil }
+
+func (o *heldContentObserver) OnInflatedObjectHeader(plumbing.ObjectType, int64, int64) error {
+	return nil
+}
+
+func (o *heldContentObserver) OnInflatedObjectContent(h plumbing.Hash, pos int64, _ uint32, _ []byte) error {
+	o.resolved = append(o.resolved, h)
+
+	var held int
+	for _, oh := range o.parser.cache.oi {
+		if oh.content != nil {
+			held++
+		}
+	}
+	// The object, the deltas it is based on, and their base.
+	chain := o.parser.cache.oiByOffset[pos].chainDepth + 1
+	o.excess = max(o.excess, held-chain)
+
+	return nil
+}
+
+func (o *heldContentObserver) OnFooter(plumbing.Hash) error { return nil }
+
+func TestParserReleasesResolvedDeltaBases(t *testing.T) {
+	t.Parallel()
+
+	base := []byte("base")
+	objects := []testPackObject{{typ: plumbing.BlobObject, content: base}}
+	want := []plumbing.Hash{testObjectHash(plumbing.BlobObject, base)}
+
+	// Eight chains of three deltas each, all starting at the one base.
+	for chain := range 8 {
+		parent, parentSize := want[0], len(base)
+		for depth := range 3 {
+			content := []byte{'c', byte(chain), byte(depth)}
+			objects = append(objects, testPackObject{
+				typ:       plumbing.REFDeltaObject,
+				content:   buildDelta(parentSize, len(content), insertOp(content)),
+				reference: parent,
+			})
+			parent, parentSize = testObjectHash(plumbing.BlobObject, content), len(content)
+			want = append(want, parent)
+		}
+	}
+
+	pack, _ := buildTestPack(t, objects...)
+	observer := &heldContentObserver{}
+	observer.parser = NewParser(bytes.NewReader(pack), WithScannerObservers(observer))
+
+	_, err := observer.parser.Parse()
+	require.NoError(t, err)
+
+	assert.ElementsMatch(t, want, observer.resolved)
+	assert.LessOrEqual(t, observer.excess, 0,
+		"content held for objects whose deltas are all resolved")
+}
+
 func TestObjectIterReturnsObjectNotFoundForMissingDeltaBase(t *testing.T) {
 	t.Parallel()
 
