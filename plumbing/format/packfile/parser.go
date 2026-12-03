@@ -354,6 +354,13 @@ func (p *Parser) resolveDeltas(ofsDeltas, refDeltas []*ObjectHeader) error {
 				return err
 			}
 		}
+		// Every delta based on parent is resolved, so nothing reads its
+		// content again. Holding it until the end of the parse would
+		// keep all of the pack's objects inflated in memory at once.
+		if parent.content != nil {
+			sync.PutBytesBuffer(parent.content)
+			parent.content = nil
+		}
 		return nil
 	}
 
