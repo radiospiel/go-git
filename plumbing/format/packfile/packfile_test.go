@@ -72,6 +72,42 @@ func TestGetByOffset(t *testing.T) {
 	})
 }
 
+func TestGetByOffsetWithHash(t *testing.T) {
+	t.Parallel()
+
+	packs := fixtures.ByTag("packfile-entries")
+	require.GreaterOrEqual(t, len(packs), 2)
+
+	packs.Run(t, func(t *testing.T, f *fixtures.Fixture) {
+		t.Parallel()
+
+		entries := fixtureutil.Entries(f)
+		p := newPackfile(t, f)
+		defer p.Close()
+
+		// The hashes the objects report come from the caller, so that the
+		// content is theirs is checked by hashing it.
+		hasher := plumbing.FromObjectFormat(config.ObjectFormat(f.ObjectFormat))
+
+		for h, o := range entries {
+			obj, err := p.GetByOffsetWithHash(o, h)
+			require.NoError(t, err)
+			assert.Equal(t, h, obj.Hash())
+
+			r, err := obj.Reader()
+			require.NoError(t, err)
+			content, err := io.ReadAll(r)
+			require.NoError(t, err)
+			require.NoError(t, r.Close())
+
+			assert.Equal(t, obj.Size(), int64(len(content)), "object %s", h)
+			computed, err := hasher.Compute(obj.Type(), content)
+			require.NoError(t, err)
+			assert.Equal(t, h, computed)
+		}
+	})
+}
+
 func TestGetAll(t *testing.T) {
 	t.Parallel()
 

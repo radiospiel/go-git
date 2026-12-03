@@ -885,7 +885,7 @@ func (s *ObjectStorage) getFromPackfileAt(pack plumbing.Hash, idx idxfile.Index,
 	if canBeDelta {
 		return s.decodeDeltaObjectAt(p, offset, h)
 	}
-	return p.GetByOffset(offset)
+	return p.GetByOffsetWithHash(offset, h)
 }
 
 // TODO: refactor this logic into packfile package.
