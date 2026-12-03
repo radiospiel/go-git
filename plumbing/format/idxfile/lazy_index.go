@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
+	stdsync "sync"
 	"time"
 
 	"github.com/go-git/go-git/v6/internal/sharedfile"
@@ -419,8 +421,27 @@ func (s *LazyIndex) CloseIdleDescriptors() error {
 // --- internal helpers; all take an io.ReaderAt so the caller controls
 //     the acquire/release lifecycle. ---
 
-// findHashPos binary-searches the names table for h, returning the flat
-// position (0..count-1) if found.
+// namesWindow is how many names findHashPos reads from the idx at once.
+const namesWindow = 128
+
+// namesPool holds the buffers findHashPos reads names into, sized for
+// namesWindow names of the largest hash.
+var namesPool = stdsync.Pool{
+	New: func() any {
+		b := make([]byte, namesWindow*formatcfg.SHA256Size)
+		return &b
+	},
+}
+
+// findHashPos searches the names table for h, returning the flat position
+// (0..count-1) if found.
+//
+// Names are read namesWindow at a time, as a read costs about the same for
+// one name as for a window of them. Object ids are evenly spread, so the
+// bytes that follow the first tell about where in its fanout bucket a name
+// sits, and the first window is read around that position: it holds the
+// name in most lookups. When it does not, the search goes on by bisection,
+// which bounds the number of reads for names that are not evenly spread.
 func (s *LazyIndex) findHashPos(idx io.ReaderAt, h plumbing.Hash) (int, bool, error) {
 	if h.Size() != s.hashSize {
 		return 0, false, fmt.Errorf("%w: %d-byte hash, index has %d", formatcfg.ErrObjectFormatMismatch, h.Size(), s.hashSize)
@@ -431,30 +452,39 @@ func (s *LazyIndex) findHashPos(idx io.ReaderAt, h plumbing.Hash) (int, bool, er
 		lo = int(s.fanout[first-1])
 	}
 	hi := int(s.fanout[first])
-	if lo >= hi {
-		return 0, false, nil
-	}
 
 	target := h.Bytes()[:s.hashSize]
-	var arr [32]byte
-	buf := arr[:s.hashSize]
+	bufp := namesPool.Get().(*[]byte)
+	defer namesPool.Put(bufp)
 
+	guess := lo + int(uint64(binary.BigEndian.Uint32(target[1:5]))*uint64(hi-lo)>>32)
 	for lo < hi {
-		mid := (lo + hi) >> 1
-		nameOff := int64(s.namesStart + mid*s.hashSize)
-		if _, err := idx.ReadAt(buf, nameOff); err != nil {
-			return 0, false, fmt.Errorf("read name at pos %d: %w", mid, err)
+		from, n := lo, hi-lo
+		if n > namesWindow {
+			from = min(max(guess-namesWindow/2, lo), hi-namesWindow)
+			n = namesWindow
 		}
 
-		cmp := bytes.Compare(target, buf)
-		switch {
-		case cmp < 0:
-			hi = mid
-		case cmp > 0:
-			lo = mid + 1
-		default:
-			return mid, true, nil
+		names := (*bufp)[:n*s.hashSize]
+		if _, err := idx.ReadAt(names, int64(s.namesStart+from*s.hashSize)); err != nil {
+			return 0, false, fmt.Errorf("read names at pos %d: %w", from, err)
 		}
+
+		switch {
+		case bytes.Compare(target, names[:s.hashSize]) < 0:
+			hi = from
+		case bytes.Compare(target, names[len(names)-s.hashSize:]) > 0:
+			lo = from + n
+		default:
+			i, found := sort.Find(n, func(i int) int {
+				return bytes.Compare(target, names[i*s.hashSize:(i+1)*s.hashSize])
+			})
+			if !found {
+				return 0, false, nil
+			}
+			return from + i, true, nil
+		}
+		guess = (lo + hi) >> 1
 	}
 	return 0, false, nil
 }
