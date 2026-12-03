@@ -148,6 +148,80 @@ func TestScannerOffsetAfterWriteObject(t *testing.T) {
 	assert.Equal(t, entries[1].CRC32, second.Crc32)
 }
 
+// countingReadSeeker counts the reads of the reader it wraps.
+type countingReadSeeker struct {
+	io.ReadSeeker
+	reads int
+}
+
+func (c *countingReadSeeker) Read(p []byte) (int, error) {
+	c.reads++
+	return c.ReadSeeker.Read(p)
+}
+
+func TestScannerReadsAnEntryByOffsetInOneRead(t *testing.T) {
+	t.Parallel()
+
+	f := fixtures.Basic().One()
+	entries := fixtureutil.ScannerEntries(f)
+	require.GreaterOrEqual(t, len(entries), 2)
+	first, second := entries[0], entries[1]
+	// Both entries have to fit in what a single read buffers.
+	require.Less(t, second.Offset+second.Size, int64(bufio.NewReader(nil).Size()))
+
+	src := &countingReadSeeker{ReadSeeker: mustPackfile(t, f)}
+	s := NewScanner(src)
+	require.True(t, s.Scan())
+	require.Equal(t, HeaderSection, s.Data().Section)
+	src.reads = 0
+
+	oh, err := s.objectHeaderAt(first.Offset)
+	require.NoError(t, err)
+	assert.Equal(t, first.Type, oh.Type)
+	assert.Equal(t, first.Size, oh.Size)
+
+	var content bytes.Buffer
+	require.NoError(t, s.inflateContentAt(oh.ContentOffset, &content, oh.Size))
+	assert.Equal(t, first.Size, int64(content.Len()))
+
+	oh, err = s.objectHeaderAt(second.Offset)
+	require.NoError(t, err)
+	assert.Equal(t, second.Type, oh.Type)
+	assert.Equal(t, second.Size, oh.Size)
+
+	assert.Equal(t, 1, src.reads)
+}
+
+func TestScannerScansAfterReadingAnEntryByOffset(t *testing.T) {
+	t.Parallel()
+
+	f := fixtures.Basic().One()
+	entries := fixtureutil.ScannerEntries(f)
+	require.NotEmpty(t, entries)
+	last := entries[len(entries)-1]
+
+	s := NewScanner(mustPackfile(t, f))
+	require.True(t, s.Scan())
+
+	oh, err := s.objectHeaderAt(last.Offset)
+	require.NoError(t, err)
+	require.NoError(t, s.inflateContentAt(oh.ContentOffset, io.Discard, oh.Size))
+
+	// The read by offset is not hashed. The scan that follows must be, or
+	// the CRCs and the pack checksum would not match.
+	require.NoError(t, s.Reset())
+	require.True(t, s.Scan())
+	require.Equal(t, HeaderSection, s.Data().Section)
+	for _, want := range entries {
+		require.True(t, s.Scan(), "entry at offset %d: %v", want.Offset, s.Error())
+		got := s.Data().Value().(ObjectHeader)
+		assert.Equal(t, want.Offset, got.Offset)
+		assert.Equal(t, want.CRC32, got.Crc32, "entry at offset %d", want.Offset)
+	}
+	require.True(t, s.Scan(), "footer: %v", s.Error())
+	assert.Equal(t, FooterSection, s.Data().Section)
+}
+
 func BenchmarkScannerBasic(b *testing.B) {
 	f := mustPackfile(b, fixtures.Basic().One())
 	scanner := NewScanner(f)

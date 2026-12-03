@@ -337,11 +337,25 @@ func (r *Scanner) WriteObject(oh *ObjectHeader, writer io.Writer) error {
 }
 
 func (r *Scanner) inflateContent(contentOffset int64, writer io.Writer, declaredSize int64) error {
-	bounded := &boundedWriter{w: writer, limit: declaredSize}
-	_, err := r.Seek(contentOffset, io.SeekStart)
-	if err != nil {
+	if _, err := r.Seek(contentOffset, io.SeekStart); err != nil {
 		return err
 	}
+	return r.inflate(writer, declaredSize)
+}
+
+// inflateContentAt is inflateContent for the read of a single object by
+// offset: what it reads is left out of the CRC and of the pack checksum.
+func (r *Scanner) inflateContentAt(contentOffset int64, writer io.Writer, declaredSize int64) error {
+	if err := r.seekUnhashed(contentOffset); err != nil {
+		return err
+	}
+	return r.inflate(writer, declaredSize)
+}
+
+// inflate writes to writer the content that starts at the current
+// position, which must inflate to declaredSize bytes.
+func (r *Scanner) inflate(writer io.Writer, declaredSize int64) error {
+	bounded := &boundedWriter{w: writer, limit: declaredSize}
 
 	// See objectEntry for why zlib reads rbuf directly.
 	zr, err := gogitsync.GetZlibReader(r.scannerReader.rbuf)
@@ -504,24 +518,23 @@ func (r *Scanner) readObjectHeader(offset int64) (ObjectHeader, error) {
 
 // objectHeaderAt reads the header of the object entry at offset without
 // reading its content, so the content is neither inflated nor hashed. The
-// header's Hash, ContentOffset and Crc32 are not set.
+// header's Hash and Crc32 are not set.
+//
+// It leaves the Scanner at the entry's content, in the unhashed mode of
+// [scannerReader.seekUnhashed]. To Scan afterwards, call SeekFromStart
+// first.
 func (r *Scanner) objectHeaderAt(offset int64) (ObjectHeader, error) {
-	if err := r.SeekFromStart(offset); err != nil {
+	if err := r.seekUnhashed(offset); err != nil {
 		return ObjectHeader{}, err
 	}
-	if err := r.Flush(); err != nil {
+	oh, err := r.readObjectHeader(offset)
+	if err != nil {
 		return ObjectHeader{}, err
 	}
-	return r.readObjectHeader(offset)
+	oh.ContentOffset = r.offset
+	return oh, nil
 }
 
-// objectEntry handles the object entries within a packfile. This is generally
-// split between object headers and their contents.
-//
-// The object header contains the object type and size. If the type cannot be parsed,
-// [ErrMalformedPackfile] is returned.
-//
-// When SHA256 is enabled, the scanner will also calculate the SHA256 for each object.
 func objectEntry(r *Scanner) (stateFn, error) {
 	if r.objIndex+1 >= int(r.objects) {
 		return packFooter, nil

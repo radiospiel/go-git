@@ -72,6 +72,84 @@ func TestGetByOffset(t *testing.T) {
 	})
 }
 
+func TestGetByOffsetWithHash(t *testing.T) {
+	t.Parallel()
+
+	packs := fixtures.ByTag("packfile-entries")
+	require.GreaterOrEqual(t, len(packs), 2)
+
+	packs.Run(t, func(t *testing.T, f *fixtures.Fixture) {
+		t.Parallel()
+
+		entries := fixtureutil.Entries(f)
+		p := newPackfile(t, f)
+		defer p.Close()
+
+		// The hashes the objects report come from the caller, so that the
+		// content is theirs is checked by hashing it.
+		hasher := plumbing.FromObjectFormat(config.ObjectFormat(f.ObjectFormat))
+
+		for h, o := range entries {
+			obj, err := p.GetByOffsetWithHash(o, h)
+			require.NoError(t, err)
+			assert.Equal(t, h, obj.Hash())
+
+			r, err := obj.Reader()
+			require.NoError(t, err)
+			content, err := io.ReadAll(r)
+			require.NoError(t, err)
+			require.NoError(t, r.Close())
+
+			assert.Equal(t, obj.Size(), int64(len(content)), "object %s", h)
+			computed, err := hasher.Compute(obj.Type(), content)
+			require.NoError(t, err)
+			assert.Equal(t, h, computed)
+		}
+	})
+}
+
+func TestGetByOffsetReportsTruncatedPackAsMalformed(t *testing.T) {
+	t.Parallel()
+
+	packs := fixtures.ByTag("packfile-entries")
+	require.GreaterOrEqual(t, len(packs), 2)
+
+	packs.Run(t, func(t *testing.T, f *fixtures.Fixture) {
+		t.Parallel()
+
+		pf, err := f.Packfile()
+		require.NoError(t, err)
+		data, err := io.ReadAll(pf)
+		require.NoError(t, err)
+
+		// The pack ends inside its last entries and has lost its checksum.
+		fs := osfs.New(t.TempDir())
+		cut, err := fs.Create("cut.pack")
+		require.NoError(t, err)
+		_, err = cut.Write(data[:len(data)-60])
+		require.NoError(t, err)
+		require.NoError(t, cut.Close())
+		file, err := fs.Open("cut.pack")
+		require.NoError(t, err)
+
+		opts := []packfile.PackfileOption{packfile.WithIdx(getIndexFromFixture(t, f))}
+		if f.ObjectFormat == "sha256" {
+			opts = append(opts, packfile.WithObjectIDSize(config.SHA256.Size()))
+		}
+		p := packfile.NewPackfile(file, opts...)
+		defer p.Close()
+
+		var failed int
+		for h, o := range fixtureutil.Entries(f) {
+			if _, err := p.GetByOffsetWithHash(o, h); err != nil {
+				failed++
+				assert.ErrorIs(t, err, packfile.ErrMalformedPackfile, "object %s", h)
+			}
+		}
+		assert.Positive(t, failed, "no entry was cut")
+	})
+}
+
 func TestGetAll(t *testing.T) {
 	t.Parallel()
 

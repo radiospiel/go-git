@@ -21,6 +21,11 @@ import (
 // that write. It runs before every refill of rbuf and on Flush, so the hash
 // writer always sees exactly the consumed bytes at object boundaries.
 //
+// A read of a single object by offset has no use for the hash writer: the
+// index already holds the object's CRC, and the pack checksum covers the
+// whole pack. seekUnhashed starts such a read. Until the next Seek, bytes
+// are neither captured nor hashed, and only the position is tracked.
+//
 // scannerReader is not thread-safe.
 type scannerReader struct {
 	reader io.Reader
@@ -28,6 +33,9 @@ type scannerReader struct {
 	rbuf   *bufio.Reader
 	offset int64
 	seeker io.Seeker
+	// unhashed is set between a seekUnhashed and the next Seek. While it
+	// is set, pending, head and committed are not maintained.
+	unhashed bool
 
 	src       teeSource
 	base      int64
@@ -48,6 +56,11 @@ func (t *teeSource) Read(p []byte) (int, error) {
 	sr := t.sr
 	if err := sr.commit(); err != nil {
 		return 0, err
+	}
+	if sr.unhashed {
+		n, err := sr.reader.Read(p)
+		sr.filled += int64(n)
+		return n, err
 	}
 	// Every byte before head is hashed. A refill usually follows a fully
 	// consumed buffer, so the slide below moves few or no bytes.
@@ -91,6 +104,7 @@ func (r *scannerReader) resetTracking() {
 func (r *scannerReader) Reset(reader io.Reader) {
 	r.reader = reader
 	r.offset = 0
+	r.unhashed = false
 
 	seeker, ok := r.reader.(io.ReadSeeker)
 	r.seeker = seeker
@@ -106,6 +120,9 @@ func (r *scannerReader) Reset(reader io.Reader) {
 func (r *scannerReader) commit() error {
 	consumed := r.filled - int64(r.rbuf.Buffered())
 	r.offset = r.base + consumed
+	if r.unhashed {
+		return nil
+	}
 	k := consumed - r.committed
 	if k <= 0 {
 		return nil
@@ -157,7 +174,38 @@ func (r *scannerReader) Seek(offset int64, whence int) (int64, error) {
 
 	var err error
 	r.offset, err = r.seeker.Seek(offset, whence)
+	r.unhashed = false
 	r.resetTracking()
 
 	return r.offset, err
+}
+
+// seekUnhashed moves to offset, counted from the start, to read a single
+// object. Nothing read from there on reaches the hash writer, until the
+// next Seek.
+//
+// When rbuf already holds the byte at offset, it is kept and the bytes
+// before offset are dropped. Reading an entry's content right after its
+// header, or the entry that follows it, then costs no read of the
+// underlying reader.
+func (r *scannerReader) seekUnhashed(offset int64) error {
+	if err := r.commit(); err != nil {
+		return err
+	}
+	if r.seeker == nil {
+		return ErrSeekNotSupported
+	}
+
+	if skip := offset - r.offset; r.unhashed && skip >= 0 && skip <= int64(r.rbuf.Buffered()) {
+		_, err := r.rbuf.Discard(int(skip))
+		r.offset = offset
+		return err
+	}
+
+	var err error
+	r.offset, err = r.seeker.Seek(offset, io.SeekStart)
+	r.unhashed = true
+	r.resetTracking()
+
+	return err
 }
