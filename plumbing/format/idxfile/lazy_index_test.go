@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"io"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -875,4 +877,138 @@ func TestLazyIndexRejectsOtherFormatHash(t *testing.T) {
 
 	_, err = idx.Contains(plumbing.NewHash(strings.Repeat("a", 64)))
 	require.ErrorIs(t, err, formatcfg.ErrObjectFormatMismatch)
+}
+
+// syntheticIdx returns an idx v2 file holding names, which must be sorted,
+// and the pack checksum it carries. The offset of the name at position i is
+// syntheticIdxOffset(i).
+func syntheticIdx(names [][]byte) ([]byte, plumbing.Hash) {
+	var buf bytes.Buffer
+	buf.Write(idxHeader)
+	_ = binary.Write(&buf, binary.BigEndian, uint32(VersionSupported))
+
+	var fanout [256]uint32
+	for _, name := range names {
+		fanout[name[0]]++
+	}
+	for i := 1; i < len(fanout); i++ {
+		fanout[i] += fanout[i-1]
+	}
+	_ = binary.Write(&buf, binary.BigEndian, fanout)
+
+	for _, name := range names {
+		buf.Write(name)
+	}
+	buf.Write(make([]byte, 4*len(names))) // CRCs
+	for i := range names {
+		_ = binary.Write(&buf, binary.BigEndian, uint32(syntheticIdxOffset(i)))
+	}
+
+	packHash := plumbing.NewHash("1111111111111111111111111111111111111111")
+	buf.Write(packHash.Bytes())
+	buf.Write(make([]byte, packHash.Size())) // idx checksum
+
+	return buf.Bytes(), packHash
+}
+
+func syntheticIdxOffset(pos int) int64 { return int64(12 + 10*pos) }
+
+// syntheticNames returns n distinct SHA-1 sized names in sorted order. The
+// first clustered of them share their leading four bytes, so they sit
+// together in one fanout bucket; the others are evenly spread.
+func syntheticNames(n, clustered int) [][]byte {
+	names := make([][]byte, n)
+	for i := range names {
+		h := hash.New(crypto.SHA1)
+		_ = binary.Write(h, binary.BigEndian, uint64(i))
+		names[i] = h.Sum(nil)
+		if i < clustered {
+			copy(names[i], []byte{0x42, 0x00, 0x00, 0x01})
+		}
+	}
+	sort.Slice(names, func(i, j int) bool { return bytes.Compare(names[i], names[j]) < 0 })
+	return names
+}
+
+var emptyRev = []byte{'R', 'I', 'D', 'X', 0, 0, 0, 1, 0, 0, 0, 1}
+
+func TestLazyIndexFindOffsetInLargeBuckets(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		clustered int
+	}{
+		{name: "evenly spread names"},
+		// The names of a bucket are not where their leading bytes
+		// suggest, so the search has to bisect.
+		{name: "names sharing a prefix", clustered: 5000},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			names := syntheticNames(60000, tc.clustered)
+			data, packHash := syntheticIdx(names)
+
+			idx, err := NewLazyIndex(readerAtOpener(data), readerAtOpener(emptyRev), packHash)
+			require.NoError(t, err)
+			defer idx.Close()
+
+			known := make(map[string]bool, len(names))
+			for i, name := range names {
+				known[string(name)] = true
+
+				h, ok := plumbing.FromBytes(name)
+				require.True(t, ok)
+				offset, err := idx.FindOffset(h)
+				require.NoError(t, err, "name at position %d", i)
+				require.Equal(t, syntheticIdxOffset(i), offset, "name at position %d", i)
+			}
+
+			for i, name := range names {
+				absent := bytes.Clone(name)
+				absent[len(absent)-1] ^= 0xff
+				if known[string(absent)] {
+					continue
+				}
+
+				h, ok := plumbing.FromBytes(absent)
+				require.True(t, ok)
+				_, err := idx.FindOffset(h)
+				require.ErrorIs(t, err, plumbing.ErrObjectNotFound, "neighbour of position %d", i)
+			}
+		})
+	}
+}
+
+// BenchmarkLazyIndexFindOffsetOnDisk looks names up in an idx the size of
+// that of a mid-sized repository, read from disk as a LazyIndex is in use.
+func BenchmarkLazyIndexFindOffsetOnDisk(b *testing.B) {
+	names := syntheticNames(400000, 0)
+	data, packHash := syntheticIdx(names)
+
+	path := filepath.Join(b.TempDir(), "pack.idx")
+	require.NoError(b, os.WriteFile(path, data, 0o600))
+
+	idx, err := NewLazyIndex(
+		func() (ReadAtCloser, error) { return os.Open(path) },
+		readerAtOpener(emptyRev),
+		packHash,
+	)
+	require.NoError(b, err)
+	defer idx.Close()
+
+	hashes := make([]plumbing.Hash, 1000)
+	for i := range hashes {
+		hashes[i], _ = plumbing.FromBytes(names[i*len(names)/len(hashes)])
+	}
+
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		if _, err := idx.FindOffset(hashes[i%len(hashes)]); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
