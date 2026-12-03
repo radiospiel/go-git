@@ -123,7 +123,10 @@ func NewParser(data io.Reader, opts ...ParserOption) *Parser {
 	if p.scanner.seeker == nil {
 		p.lowMemoryMode = false
 	}
-	p.scanner.lowMemoryMode = p.lowMemoryMode
+	// A source that seeks is read again when a delta is resolved, so the
+	// scanner does not hold what it inflates. Holding it would keep every
+	// delta of the pack in memory from the scan until it is resolved.
+	p.scanner.lowMemoryMode = p.scanner.seeker != nil
 	p.cache = newParserCache()
 
 	return p
@@ -273,7 +276,7 @@ func (p *Parser) ensureContent(oh *ObjectHeader) error {
 		deltaData := sync.GetBytesBuffer()
 		defer sync.PutBytesBuffer(deltaData)
 
-		err = p.scanner.inflateContent(oh.ContentOffset, deltaData, oh.Size)
+		err = p.scanner.inflateContentAt(oh.ContentOffset, deltaData, oh.Size)
 		if err != nil {
 			return fmt.Errorf("inflating content at offset %v: %w", oh.ContentOffset, err)
 		}
@@ -353,6 +356,13 @@ func (p *Parser) resolveDeltas(ofsDeltas, refDeltas []*ObjectHeader) error {
 			if err := visit(c); err != nil {
 				return err
 			}
+		}
+		// Every delta based on parent is resolved, so nothing reads its
+		// content again. Holding it until the end of the parse would
+		// keep all of the pack's objects inflated in memory at once.
+		if parent.content != nil {
+			sync.PutBytesBuffer(parent.content)
+			parent.content = nil
 		}
 		return nil
 	}
@@ -532,7 +542,7 @@ func (p *Parser) parentReader(parent *ObjectHeader) (io.ReaderAt, int64, error) 
 	}
 	parent.content.Grow(growHint(parent.Size))
 
-	err := p.scanner.inflateContent(parent.ContentOffset, parent.content, parent.Size)
+	err := p.scanner.inflateContentAt(parent.ContentOffset, parent.content, parent.Size)
 	if err != nil {
 		return nil, 0, ErrReferenceDeltaNotFound
 	}
