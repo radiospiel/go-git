@@ -92,11 +92,16 @@ func (r *scannerReader) Reset(reader io.Reader) {
 	r.reader = reader
 	r.offset = 0
 
-	seeker, ok := r.reader.(io.ReadSeeker)
-	r.seeker = seeker
+	r.seeker = nil
 
-	if ok {
-		r.offset, _ = seeker.Seek(0, io.SeekStart)
+	// Implementing io.Seeker does not mean being able to seek: an os.File
+	// that is a pipe does, and fails every Seek. Only a source that moves
+	// to its start is taken to seek.
+	if seeker, ok := r.reader.(io.ReadSeeker); ok {
+		if offset, err := seeker.Seek(0, io.SeekStart); err == nil {
+			r.seeker = seeker
+			r.offset = offset
+		}
 	}
 	r.resetTracking()
 }
