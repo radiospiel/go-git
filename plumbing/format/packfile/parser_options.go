@@ -48,10 +48,11 @@ func WithObjectFormat(of config.ObjectFormat) ParserOption {
 // may no support low memory mode (i.e. memory storage), for storage
 // types that do support it, this becomes an opt-in feature.
 //
-// When enabled the inflated content of all delta objects (ofs and ref)
-// will be loaded into cache, making it faster to navigate through them.
-// If the reader provided to the parser does not implement io.Seeker,
-// full objects may also be loaded into memory.
+// When enabled the content of an object stays in memory while the deltas
+// based on it are resolved, instead of being read back from the storage
+// for each of them. If the reader provided to the parser does not
+// implement io.Seeker, the content of every object and delta is loaded
+// into memory as it is scanned, as it cannot be read again.
 func WithHighMemoryMode() ParserOption {
 	return func(p *Parser) {
 		p.lowMemoryMode = false

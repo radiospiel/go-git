@@ -123,7 +123,10 @@ func NewParser(data io.Reader, opts ...ParserOption) *Parser {
 	if p.scanner.seeker == nil {
 		p.lowMemoryMode = false
 	}
-	p.scanner.lowMemoryMode = p.lowMemoryMode
+	// A source that seeks is read again when a delta is resolved, so the
+	// scanner does not hold what it inflates. Holding it would keep every
+	// delta of the pack in memory from the scan until it is resolved.
+	p.scanner.lowMemoryMode = p.scanner.seeker != nil
 	p.cache = newParserCache()
 
 	return p
