@@ -87,14 +87,18 @@ func (o *heldContentObserver) OnFooter(plumbing.Hash) error { return nil }
 func TestParserReleasesResolvedDeltaBases(t *testing.T) {
 	t.Parallel()
 
-	base := []byte("base")
-	objects := []testPackObject{{typ: plumbing.BlobObject, content: base}}
-	want := []plumbing.Hash{testObjectHash(plumbing.BlobObject, base)}
-
 	// Eight chains of three deltas each, all starting at the one base.
-	for chain := range 8 {
+	const chains, chainLength = 8, 3
+
+	base := []byte("base")
+	objects := make([]testPackObject, 0, 1+chains*chainLength)
+	objects = append(objects, testPackObject{typ: plumbing.BlobObject, content: base})
+	want := make([]plumbing.Hash, 0, 1+chains*chainLength)
+	want = append(want, testObjectHash(plumbing.BlobObject, base))
+
+	for chain := range chains {
 		parent, parentSize := want[0], len(base)
-		for depth := range 3 {
+		for depth := range chainLength {
 			content := []byte{'c', byte(chain), byte(depth)}
 			objects = append(objects, testPackObject{
 				typ:       plumbing.REFDeltaObject,
