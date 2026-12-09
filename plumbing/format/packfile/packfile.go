@@ -18,7 +18,6 @@ import (
 	format "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/idxfile"
 	"github.com/go-git/go-git/v6/plumbing/storer"
-	"github.com/go-git/go-git/v6/utils/ioutil"
 )
 
 var (
@@ -123,6 +122,37 @@ func (p *Packfile) GetByOffset(offset int64) (plumbing.EncodedObject, error) {
 	}
 
 	return p.getByOffset(offset)
+}
+
+// GetByOffsetWithHash is [Packfile.GetByOffset] for a caller that already
+// holds the hash of the object at offset, such as one that found offset by
+// looking h up in the index. It saves finding the hash from the offset
+// again. h is not checked against the index.
+func (p *Packfile) GetByOffsetWithHash(offset int64, h plumbing.Hash) (plumbing.EncodedObject, error) {
+	if p.closed.Load() {
+		return nil, fs.ErrClosed
+	}
+	if err := p.init(); err != nil {
+		return nil, err
+	}
+	p.m.Lock()
+	defer p.m.Unlock()
+	// Re-check after Lock: Close may have flipped closed and torn
+	// down the scanner between the early Load and the Lock.
+	if p.closed.Load() {
+		return nil, fs.ErrClosed
+	}
+
+	if obj, ok := p.cache.Get(h); ok {
+		return obj, nil
+	}
+
+	oh, err := p.headerFromOffset(offset, h)
+	if err != nil {
+		return nil, err
+	}
+
+	return p.objectFromHeader(oh)
 }
 
 // ExternalBaseError is returned by [Packfile.GetTypeByOffset] when a delta
@@ -274,7 +304,7 @@ func (p *Packfile) get(h plumbing.Hash) (plumbing.EncodedObject, error) {
 		return nil, err
 	}
 
-	oh, err := p.headerFromOffset(offset)
+	oh, err := p.headerFromOffset(offset, h)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +323,7 @@ func (p *Packfile) getByOffset(offset int64) (plumbing.EncodedObject, error) {
 		return obj, nil
 	}
 
-	oh, err := p.headerFromOffset(offset)
+	oh, err := p.headerFromOffset(offset, h)
 	if err != nil {
 		return nil, err
 	}
@@ -378,20 +408,16 @@ func (p *Packfile) init() error {
 	return p.onceErr
 }
 
-func (p *Packfile) headerFromOffset(offset int64) (*ObjectHeader, error) {
-	err := p.scanner.SeekFromStart(offset)
+// headerFromOffset reads the header of the entry at offset, which holds the
+// object with the hash h. It reads the header alone: h comes from the index,
+// so the content does not have to be inflated and hashed to learn it.
+func (p *Packfile) headerFromOffset(offset int64, h plumbing.Hash) (*ObjectHeader, error) {
+	oh, err := p.scanner.objectHeaderAt(offset)
 	if err != nil {
-		return nil, err
+		return nil, malformedIfTruncated(err)
 	}
+	oh.Hash = h
 
-	if !p.scanner.Scan() {
-		if err := p.scanner.Error(); err != nil {
-			return nil, err
-		}
-		return nil, plumbing.ErrObjectNotFound
-	}
-
-	oh := p.scanner.Data().Value().(ObjectHeader)
 	return &oh, nil
 }
 
@@ -467,27 +493,27 @@ func (p *Packfile) objectFromHeader(oh *ObjectHeader) (plumbing.EncodedObject, e
 }
 
 func (p *Packfile) getMemoryObject(oh *ObjectHeader) (plumbing.EncodedObject, error) {
-	of := format.SHA1
-	if p.objectIDSize == format.SHA256.Size() {
-		of = format.SHA256
-	}
-	h := plumbing.FromObjectFormat(of)
-	obj := plumbing.NewMemoryObject(h)
+	obj := &packedObject{hash: oh.Hash}
 
 	obj.SetSize(oh.Size)
 	obj.SetType(oh.Type)
 
-	w, err := obj.Writer()
-	if err != nil {
-		return nil, err
-	}
-	defer ioutil.CheckClose(w, &err)
-
+	var err error
 	switch oh.Type {
 	case plumbing.CommitObject, plumbing.TreeObject, plumbing.BlobObject, plumbing.TagObject:
-		err = p.scanner.inflateContent(oh.ContentOffset, w, oh.Size)
+		err = malformedIfTruncated(p.scanner.inflateContentAt(oh.ContentOffset, obj, oh.Size))
 
 	case plumbing.REFDeltaObject, plumbing.OFSDeltaObject:
+		// The delta is read before its base, while the Scanner is still
+		// at this entry.
+		delta := gogitsync.GetBytesBuffer()
+		defer gogitsync.PutBytesBuffer(delta)
+
+		err = malformedIfTruncated(p.scanner.inflateContentAt(oh.ContentOffset, delta, oh.Size))
+		if err != nil {
+			return nil, fmt.Errorf("cannot inflate content: %w", err)
+		}
+
 		var parent plumbing.EncodedObject
 
 		switch oh.Type {
@@ -505,20 +531,8 @@ func (p *Packfile) getMemoryObject(oh *ObjectHeader) (plumbing.EncodedObject, er
 			return nil, fmt.Errorf("cannot find base object: %w", err)
 		}
 
-		// The scanner pre-populates oh.content for delta objects when
-		// running outside low-memory mode; only inflate when we don't
-		// already hold the bytes, otherwise this would append a
-		// duplicate copy of the delta payload.
-		if oh.content == nil {
-			oh.content = gogitsync.GetBytesBuffer()
-			err = p.scanner.inflateContent(oh.ContentOffset, oh.content, oh.Size)
-			if err != nil {
-				return nil, fmt.Errorf("cannot inflate content: %w", err)
-			}
-		}
-
 		obj.SetType(parent.Type())
-		err = ApplyDelta(obj, parent, oh.content)
+		err = ApplyDelta(obj, parent, delta)
 
 	default:
 		err = ErrInvalidObject.AddDetails("type %q", oh.Type)
@@ -532,3 +546,23 @@ func (p *Packfile) getMemoryObject(oh *ObjectHeader) (plumbing.EncodedObject, er
 
 	return obj, nil
 }
+
+// malformedIfTruncated reports a pack that ends inside an entry, or an entry
+// that inflates to less than its header declares, as [ErrMalformedPackfile].
+// Any other error is returned as it is.
+func malformedIfTruncated(err error) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrInflatedSizeShort) {
+		return fmt.Errorf("%w: %w", ErrMalformedPackfile, err)
+	}
+	return err
+}
+
+// packedObject is an object read into memory from a packfile. Its hash is
+// the one the index holds for it, so it is not computed from the content.
+type packedObject struct {
+	plumbing.MemoryObject
+	hash plumbing.Hash
+}
+
+// Hash implements the plumbing.EncodedObject interface.
+func (o *packedObject) Hash() plumbing.Hash { return o.hash }
